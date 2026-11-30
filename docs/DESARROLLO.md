@@ -52,7 +52,7 @@ Los tests no usan red, micrófono ni GPU, y nunca ejecutan comandos reales que m
 
 ## Regenerar los GIFs
 
-Los GIFs de `docs/gifs/` se generan renderizando la GUI real fuera de pantalla con conversaciones guionizadas:
+Los GIFs de `docs/gifs/` se generan renderizando la GUI fuera de pantalla:
 
 ```bash
 pip install -r requirements-dev.txt   # incluye Pillow

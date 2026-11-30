@@ -56,8 +56,6 @@ Asistente de escritorio para Linux con personalidad propia: una mascota flotante
   <img src="docs/gifs/cloe_modo_llamada.gif" alt="Llamada con Cloe: estados escuchando y hablando, transcripción en vivo e interrupción" width="614"/>
 </p>
 
-> Los GIFs se generan renderizando la **interfaz real** de Cloe con conversaciones guionizadas (sin LLM ni micrófono), con [`scripts/generar_gifs.py`](scripts/generar_gifs.py). Las capturas de abajo son de uso real.
-
 <p align="center">
   <img src="assets/cloe_vision_pantalla.png" alt="Cloe analizando la pantalla y el contenido de la terminal del usuario" width="700"/>
 </p>
