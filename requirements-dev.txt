@@ -1,0 +1,3 @@
+pytest>=8.0
+# Para regenerar los GIFs de docs/gifs (scripts/generar_gifs.py)
+Pillow>=10.0

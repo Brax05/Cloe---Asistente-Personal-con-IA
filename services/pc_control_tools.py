@@ -220,6 +220,32 @@ _APP_CATALOG: list[tuple[tuple[str, ...], str, list[list[str]]]] = [
 ]
 
 
+_DESKTOP_DIRS = (
+    "/usr/share/applications",
+    "/usr/local/share/applications",
+    "/var/lib/snapd/desktop/applications",
+    "/var/lib/flatpak/exports/share/applications",
+    os.path.expanduser("~/.local/share/applications"),
+)
+
+
+def _has_desktop_entry(bin_name: str) -> bool:
+    """True si existe un .desktop visible cuyo Exec= lanza exactamente ese binario."""
+    exec_re = re.compile(rf"^Exec=(?:\S*/)?{re.escape(bin_name)}(?:\s|$)", re.MULTILINE)
+    for d in _DESKTOP_DIRS:
+        for path in glob.glob(os.path.join(d, "*.desktop")):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    content = fh.read(20000)
+            except OSError:
+                continue
+            if re.search(r"^NoDisplay=true", content, re.MULTILINE):
+                continue
+            if exec_re.search(content):
+                return True
+    return False
+
+
 def launch_desktop_app(target_query: str) -> str:
     """Busca y lanza una aplicación de escritorio en Linux sin bloquear a Cloe."""
     q = (target_query or "").strip().lower()
@@ -255,11 +281,12 @@ def launch_desktop_app(target_query: str) -> str:
                     continue
             return f"No encontré {display_name} instalado en tu sistema."
 
-    # Intento directo seguro si el nombre coincide con un binario conocido en /usr/bin
+    # Intento directo: solo binarios que sean aplicaciones de escritorio (tienen archivo .desktop).
+    # Así "ejecuta poweroff" o "abre rm" nunca lanzan herramientas de sistema.
     clean_bin = re.sub(r"[^a-z0-9_\-]", "", q.split()[0])
-    if clean_bin and clean_bin not in ("rm", "dd", "sudo", "sh", "bash", "kill", "pkill", "reboot", "shutdown"):
+    if clean_bin and _has_desktop_entry(clean_bin):
         path_bin = shutil.which(clean_bin)
-        if path_bin and (path_bin.startswith("/usr/bin/") or path_bin.startswith("/snap/bin/")):
+        if path_bin:
             try:
                 subprocess.Popen(
                     [clean_bin],
@@ -366,6 +393,55 @@ def get_system_status_summary() -> str:
 
 
 # ── 4. Detector y Ejecutor de Intenciones de Control del PC ───────────────────
+_VOL_NOUN = r"(?:volumen|audio|sonido)"
+_VOL_UP = r"(?:sube|s[uú]bele|aumenta|aum[eé]ntale|incrementa)"
+_VOL_DOWN = r"(?:baja|b[aá]jale|reduce|red[uú]cele|disminuye)"
+_FILLER = r"(?:\s+(?:el|la|al|un|una|poco|poquito|m[aá]s|tantito|del|de|a))*"
+
+_VOL_UNMUTE_RE = re.compile(r"\b(?:quita(?:le)?\s+el\s+silencio|desmutea|activa\s+el\s+(?:sonido|audio)|unmute)\b")
+_VOL_MUTE_RE = re.compile(
+    r"\b(?:silencia|mutea|pon(?:le)?\s+(?:en\s+)?mute)\b(?:\s+(?:el|la|mi))?\s+(?:pc|computador|computadora|ordenador|sistema|"
+    + _VOL_NOUN + r")\b|\bsin\s+sonido\b\s*$|^\s*(?:silencia|mutea)\s*$"
+)
+_VOL_STATUS_RE = re.compile(
+    r"\b(?:en\s+cu[aá]nto\s+est[aá]|qu[eé]\s+nivel\s+(?:de|tiene)|cu[aá]l\s+es|c[oó]mo\s+est[aá])\s+(?:el\s+)?(?:nivel\s+del?\s+)?volumen\b"
+)
+_VOL_UP_RE = re.compile(rf"\b{_VOL_UP}\b{_FILLER}\s+{_VOL_NOUN}\b|\bm[aá]s\s+volumen\b")
+_VOL_DOWN_RE = re.compile(rf"\b{_VOL_DOWN}\b{_FILLER}\s+{_VOL_NOUN}\b|\bmenos\s+volumen\b")
+_VOL_SET_RE = re.compile(
+    r"\b(?:pon|deja|ajusta|cambia|sube|baja)(?:le)?\s+(?:el\s+)?volumen\s+(?:al?|en)\s+(\d{1,3})\b"
+    r"|\bvolumen\s+(?:al?\s+|en\s+)?(\d{1,3})\s*(?:%|por\s*ciento)?\s*$"
+)
+_VOL_AMOUNT_RE = re.compile(r"\b(\d{1,3})\s*(?:%|por\s*ciento|puntos)?")
+
+
+def parse_volume_intent(text: str) -> Optional[tuple[str, Optional[int]]]:
+    """
+    Interpreta órdenes de volumen sin ejecutarlas. Devuelve (acción, valor) o None:
+      ('unmute'|'mute'|'status', None) | ('set', 0-120) | ('up'|'down', paso)
+    """
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    if _VOL_UNMUTE_RE.search(low):
+        return "unmute", None
+    if _VOL_MUTE_RE.search(low):
+        return "mute", None
+    if _VOL_STATUS_RE.search(low):
+        return "status", None
+    up = _VOL_UP_RE.search(low)
+    down = _VOL_DOWN_RE.search(low)
+    m_set = _VOL_SET_RE.search(low)
+    # "sube el volumen a 80" = fijar; "baja el volumen 20" = bajar 20 puntos
+    if m_set and (m_set.group(1) or not (up or down)):
+        return "set", max(0, min(120, int(m_set.group(1) or m_set.group(2))))
+    if up or down:
+        m_amt = _VOL_AMOUNT_RE.search(low[(up or down).start():])
+        step = int(m_amt.group(1)) if m_amt else 10
+        return ("up" if up else "down"), step
+    return None
+
+
 def handle_pc_control_intent(user_text: str) -> Optional[str]:
     """
     Detecta si el usuario pide controlar el volumen, abrir una app o consultar el estado del PC.
@@ -377,36 +453,10 @@ def handle_pc_control_intent(user_text: str) -> Optional[str]:
     low = raw.lower()
 
     # A) Control de Volumen
-    if re.search(
-        r"\b(sube|súbele|subele|aumenta|más|mas|baja|bájale|bajale|reduce|menos|pon|ajusta|deja|silencia|mutea|quita el silencio|activa el sonido|en cuánto está|en cuanto esta|nivel de)\b.*\b(volumen|audio|sonido)\b"
-        r"|\b(volumen)\s+(?:al?\s+)?(\d{1,3})\s*%?"
-        r"|\b(mutea|silencia)\s+(?:el\s+)?(pc|computador|ordenador|sistema)\b",
-        low,
-    ):
-        num_match = re.search(r"(\d{1,3})\s*%?", low)
-        if any(w in low for w in ("quita el silencio", "desmutea", "activa el sonido", "unmute")):
-            res = set_system_volume("unmute")
-        elif any(w in low for w in ("silencia", "mutea", "pon mute", "sin sonido")):
-            res = set_system_volume("mute")
-        elif any(w in low for w in ("en cuánto", "en cuanto", "qué nivel", "que nivel", "cuál es el volumen", "cual es el volumen")):
-            res = set_system_volume("status")
-        elif any(w in low for w in ("sube", "súbele", "subele", "aumenta", "más volumen", "mas volumen")):
-            step = int(num_match.group(1)) if num_match else 10
-            # Si dice "sube el volumen a 80", es un 'set'
-            if re.search(r"\b(a|al)\s+\d{1,3}", low):
-                res = set_system_volume("set", step)
-            else:
-                res = set_system_volume("up", step)
-        elif any(w in low for w in ("baja", "bájale", "bajale", "reduce", "menos volumen")):
-            step = int(num_match.group(1)) if num_match else 10
-            if re.search(r"\b(a|al)\s+\d{1,3}", low):
-                res = set_system_volume("set", step)
-            else:
-                res = set_system_volume("down", step)
-        elif num_match:
-            res = set_system_volume("set", int(num_match.group(1)))
-        else:
-            res = set_system_volume("status")
+    vol = parse_volume_intent(low)
+    if vol is not None:
+        action, value = vol
+        res = set_system_volume(action, value) if value is not None else set_system_volume(action)
         return f"[Acción del sistema ejecutada en Linux: {res} Confírmaselo al usuario con naturalidad.]"
 
     # B) Abrir Aplicaciones de Escritorio

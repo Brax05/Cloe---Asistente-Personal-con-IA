@@ -1,10 +1,10 @@
 import base64
 from email.mime.text import MIMEText
-from googleapiclient.discovery import build
-from google.oauth2.credentials import Credentials
 
 
-def get_gmail_service(creds: Credentials):
+def get_gmail_service(creds):
+    from googleapiclient.discovery import build
+
     return build("gmail", "v1", credentials=creds)
 
 

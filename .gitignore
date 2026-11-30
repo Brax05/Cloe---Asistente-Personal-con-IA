@@ -1,5 +1,6 @@
 .env
 token.pickle
+token.json
 .cache
 __pycache__/
 *.pyc

@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
     QTextEdit, QComboBox, QSlider, QScrollArea,
 )
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QTimer, QPoint, QRectF, QUrl,
+    Qt, QThread, pyqtSignal, QTimer, QPoint, QRectF, QUrl, QObject,
 )
 from PyQt6.QtGui import (
     QPainter, QPainterPath, QColor, QLinearGradient, QRadialGradient,
@@ -56,6 +56,12 @@ from services.vision_clipboard_tools import (
     get_active_window_context,
 )
 from services.terminal_tools import pop_last_terminal_card
+from services import confirmation
+
+
+class LiveCallBridge(QObject):
+    """Pasa los eventos de la llamada (hilo de Gemini Live) al hilo de la GUI de forma segura."""
+    event = pyqtSignal(str, dict)
 
 
 # ── Repertorio de Kaomojis y Prompts Espontáneos ──────────────────────────────
@@ -617,8 +623,12 @@ class CloeWorker(QThread):
         speak_enabled: bool = True,
         conversational: bool = False,
         image_b64: str | None = None,
+        spontaneous: bool = False,
     ):
         super().__init__()
+        # spontaneous=True: el mensaje lo genera la app (charla espontánea), no el usuario.
+        # No se interpretan intenciones y el prompt no se guarda en el historial como si lo hubiera escrito él.
+        self.spontaneous = spontaneous
         self.client = client
         self.messages = messages
         self.tools = tools
@@ -672,7 +682,10 @@ class CloeWorker(QThread):
                 self.dispatcher,
                 on_token=on_token,
                 num_predict=max_tokens,
+                detect_intents=not self.spontaneous,
             )
+            if self.spontaneous:
+                self.messages[:] = [m for m in self.messages if m is not user_msg]
             elapsed = max(0.05, time.monotonic() - t0)
             tok_s = max(1, token_count) / elapsed
             self.messages.append({"role": "assistant", "content": reply})
@@ -1573,43 +1586,49 @@ class PetDockWidget(QFrame):
         )
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(6, 3, 6, 3)
-        row.setSpacing(2)
+        row.setContentsMargins(4, 3, 4, 3)
+        row.setSpacing(1)
 
         btn_love = QPushButton("♥")
         btn_love.setToolTip("Acariciar lomo (Ronroneo ฅ^•ﻌ•^ฅ)")
-        btn_love.setFixedSize(22, 22)
+        btn_love.setFixedSize(21, 21)
         btn_love.setStyleSheet("QPushButton:hover { color: #ff79c6; background-color: rgba(255,121,198,35); }")
         btn_love.clicked.connect(lambda: self._ctrl.pet_action("love"))
         row.addWidget(btn_love)
 
         btn_feed = QPushButton("🐟")
         btn_feed.setToolTip("Dar Cyber-Atún (+RAM 🐟)")
-        btn_feed.setFixedSize(22, 22)
+        btn_feed.setFixedSize(21, 21)
         btn_feed.clicked.connect(lambda: self._ctrl.pet_action("feed"))
         row.addWidget(btn_feed)
 
         self.btn_pomodoro = QPushButton("🍅")
         self.btn_pomodoro.setToolTip("Iniciar / Cancelar Pomodoro de 25 min 🍅")
-        self.btn_pomodoro.setFixedSize(22, 22)
+        self.btn_pomodoro.setFixedSize(21, 21)
         self.btn_pomodoro.clicked.connect(lambda: self._ctrl.pet_action("pomodoro"))
         row.addWidget(self.btn_pomodoro)
 
         self.btn_sleep = QPushButton("🌙")
         self.btn_sleep.setToolTip("Dormir / No Molestar ( -ω-): Cloe no realiza nada sola")
-        self.btn_sleep.setFixedSize(22, 22)
+        self.btn_sleep.setFixedSize(21, 21)
         self.btn_sleep.clicked.connect(lambda: self._ctrl.pet_action("sleep"))
         row.addWidget(self.btn_sleep)
 
         self.btn_voice = QPushButton("🔊")
         self.btn_voice.setToolTip("Voz de Cloe ON/OFF")
-        self.btn_voice.setFixedSize(22, 22)
+        self.btn_voice.setFixedSize(21, 21)
         self.btn_voice.clicked.connect(self._ctrl.toggle_voice_button)
         row.addWidget(self.btn_voice)
 
+        self.btn_call = QPushButton("📞")
+        self.btn_call.setToolTip("Modo llamada: habla con Cloe en tiempo real (Gemini Live)")
+        self.btn_call.setFixedSize(21, 21)
+        self.btn_call.clicked.connect(self._ctrl.toggle_call)
+        row.addWidget(self.btn_call)
+
         self.btn_bubble = QPushButton("💬")
         self.btn_bubble.setToolTip("Mostrar / Ocultar Burbuja al costado")
-        self.btn_bubble.setFixedSize(22, 22)
+        self.btn_bubble.setFixedSize(21, 21)
         self.btn_bubble.clicked.connect(self._ctrl.toggle_bubble)
         row.addWidget(self.btn_bubble)
 
@@ -1623,6 +1642,17 @@ class PetDockWidget(QFrame):
         else:
             self.btn_pomodoro.setStyleSheet("")
             self.btn_pomodoro.setToolTip("Iniciar / Cancelar Pomodoro de 25 min 🍅")
+
+    def set_call_active(self, active: bool):
+        if active:
+            self.btn_call.setStyleSheet(
+                "QPushButton { background-color: rgba(247, 118, 142, 90); "
+                "border: 1px solid #f7768e; color: #ffffff; border-radius: 10px; }"
+            )
+            self.btn_call.setToolTip("📞 En llamada con Cloe (clic para colgar)")
+        else:
+            self.btn_call.setStyleSheet("")
+            self.btn_call.setToolTip("Modo llamada: habla con Cloe en tiempo real (Gemini Live)")
 
     def set_sleep_active(self, active: bool):
         if active:
@@ -1818,6 +1848,12 @@ class CloePet(QWidget):
         self.services = {}
         self._busy = False
         self._voice_io = None
+        # Modo llamada (Gemini Live)
+        self._call = None
+        self._call_user_text = ""
+        self._call_reply_text = ""
+        self._call_bridge = LiveCallBridge(self)
+        self._call_bridge.event.connect(self._on_call_event)
         self._voice_loading = False
         self._voice_enabled = True
         self._pending_listen = False
@@ -2055,6 +2091,7 @@ class CloePet(QWidget):
     # ── Parada de Actividad Autónoma (para Modo Dormir / No Molestar 🌙) ──────
     def _stop_all_autonomous_activity(self):
         """Detiene inmediatamente cualquier charla espontánea, gatos aleatorios, voz o generación en curso."""
+        self._end_call()
         self._conversation_mode = False
         self._pending_listen = False
         self._hold_listening = False
@@ -2199,7 +2236,7 @@ class CloePet(QWidget):
 
     def _begin_hold_to_talk(self):
         """Se activa al mantener presionado el círculo: escucha mientras mantienes presionado."""
-        if self._dragging or self._conversation_mode or self._sleeping:
+        if self._dragging or self._conversation_mode or self._sleeping or self._call_active():
             return
         if self._voice_io is not None:
             self._voice_io.stop_speaking()
@@ -2213,6 +2250,8 @@ class CloePet(QWidget):
             self._start_listening()
 
     def _set_conversation_mode(self, enabled: bool):
+        if enabled and self._call_active():
+            return  # durante la llamada Gemini Live ya escucha todo el tiempo
         self._conversation_mode = enabled
         if enabled:
             self._voice_enabled = True
@@ -2229,6 +2268,140 @@ class CloePet(QWidget):
             if self._voice_io is not None:
                 self._voice_io.stop_speaking()
             self._set_state_mode("sleeping" if self._sleeping else "idle")
+
+    # ── Modo Llamada en Tiempo Real (Gemini Live) ─────────────────────────────
+    def _call_active(self) -> bool:
+        return self._call is not None and self._call.running
+
+    def toggle_call(self):
+        if self._call_active():
+            self._end_call()
+        else:
+            self._start_call()
+
+    def _show_call_message(self, text: str):
+        if not self._popup_panel.isVisible():
+            self._popup_panel.set_bubble_visible(True)
+        self._popup_panel._user_pill.hide()
+        self._popup_panel.update_single_exchange(None, text, streaming=False)
+
+    def _start_call(self):
+        if not hasattr(self, "dispatcher"):
+            self._show_call_message("(=^･ω･^=)? Aún me estoy despertando… inténtalo en unos segundos.")
+            return
+        from voice.live import LiveCallSession, LiveConfig, LiveError
+        from services.live_toolbox import CloeLiveToolbox, build_call_system_instruction
+
+        cfg = LiveConfig.from_env()
+        if not cfg.api_key:
+            self._show_call_message(
+                "📞 Para el **modo llamada** necesito una API key **gratuita** de Gemini.\n\n"
+                "1. Créala en https://aistudio.google.com/apikey\n"
+                "2. Abre ⚙️ ajustes, elige **Gemini** y pégala.\n\n"
+                "Después pulsa 📞 otra vez."
+            )
+            return
+
+        # Apagar los otros modos de voz para que no compitan por el micrófono y el altavoz
+        if self._sleeping:
+            self._sleeping = False
+            self._dock.set_sleep_active(False)
+        self._set_conversation_mode(False)
+        self._pending_listen = False
+        self._hold_listening = False
+        self._stop_generation()
+        self._solo_timer.stop()
+
+        self._call_user_text = ""
+        self._call_reply_text = ""
+        system = build_call_system_instruction(get_modelfile_system())
+        self._call = LiveCallSession(
+            cfg,
+            system,
+            toolbox=CloeLiveToolbox(self.dispatcher, self.tools),
+            on_event=lambda kind, data: self._call_bridge.event.emit(kind, data),
+        )
+        try:
+            self._call.start()
+        except LiveError as exc:
+            self._call = None
+            self._show_call_message(f"📞 {exc}")
+            return
+        self._dock.set_call_active(True)
+        self._set_state_mode("thinking", custom_icon="📞", custom_face="(=^･ω･^=)📞")
+        self._show_call_message("📞 **Llamando a Cloe…** habla cuando quieras. Pulsa 📞 para colgar.")
+
+    def _end_call(self):
+        call = self._call
+        if call is not None and call.running:
+            call.stop(wait=False)  # el evento "ended" llega en cuanto se cierre todo
+
+    def _call_text_submitted(self, text: str):
+        """Lo que se escribe (o los botones Autorizar/Cancelar) durante la llamada."""
+        if text.strip().lower() in ("autorizo el comando", "cancelar comando"):
+            note = confirmation.resolve_pending(text)
+            card = pop_last_terminal_card()
+            if card is not None:
+                self._popup_panel.set_cards([card])
+            if note and self._call is not None:
+                self._call.send_text(f"(Mensaje del sistema, el usuario pulsó un botón) {note}")
+            return
+        self._append_message("Tú", text)
+        self.messages.append({"role": "user", "content": text})
+        if self._call is not None:
+            self._call.send_text(text)
+
+    def _on_call_event(self, kind: str, data: dict):
+        if kind == "state":
+            state = data.get("state")
+            if state == "connecting":
+                self._set_state_mode("thinking", custom_icon="📞", custom_face="(=^･ω･^=)📞")
+            elif state == "listening":
+                self._set_state_mode("listening", custom_icon="📞")
+            elif state == "speaking":
+                self._mic_level = 0.0
+                self._set_state_mode("speaking", custom_icon="📞")
+            elif state == "ended":
+                self._call = None
+                self._mic_level = 0.0
+                self._dock.set_call_active(False)
+                self._set_state_mode("sleeping" if self._sleeping else "idle", custom_icon="🐾")
+                self._popup_panel._metrics_lbl.setText("📞 Llamada terminada")
+                self._popup_panel._metrics_lbl.show()
+                self._schedule_solo()
+        elif kind == "level":
+            if self._state_mode == "listening":
+                self._mic_level = float(data.get("value", 0.0))
+                self._orb.update()
+        elif kind == "user_text":
+            self._call_user_text = data.get("text", "")
+            if data.get("final"):
+                self._call_reply_text = ""
+                self._append_message("Tú", self._call_user_text)
+                self.messages.append({"role": "user", "content": self._call_user_text})
+            if self._popup_panel.isVisible():
+                self._popup_panel.update_single_exchange(self._call_user_text, self._call_reply_text or "…", streaming=True)
+        elif kind == "cloe_text":
+            self._call_reply_text = data.get("text", "")
+            final = bool(data.get("final"))
+            if final:
+                self._append_message("Cloe", self._call_reply_text)
+                self.messages.append({"role": "assistant", "content": self._call_reply_text})
+            if self._popup_panel.isVisible():
+                self._popup_panel.update_single_exchange(
+                    self._call_user_text or None, self._call_reply_text, streaming=not final
+                )
+        elif kind == "tool":
+            card = pop_last_terminal_card()
+            if card is not None:
+                self._popup_panel.set_cards([card])
+                if not self._popup_panel.isVisible():
+                    self._popup_panel.set_bubble_visible(True)
+        elif kind == "info":
+            self._popup_panel._metrics_lbl.setText(f"📞 {data.get('message', '')}")
+            self._popup_panel._metrics_lbl.show()
+        elif kind == "error":
+            self._show_call_message(f"📞 (=；ω；=) {data.get('message', 'La llamada falló.')}")
 
     # ── Menú Contextual (Clic Derecho) ────────────────────────────────────────
     def contextMenuEvent(self, event):
@@ -2261,6 +2434,11 @@ class CloePet(QWidget):
         conv_act.setChecked(self._conversation_mode)
         conv_act.toggled.connect(self._set_conversation_mode)
 
+        call_act = QAction("📞  Modo llamada en tiempo real (Gemini Live)", self)
+        call_act.setCheckable(True)
+        call_act.setChecked(self._call_active())
+        call_act.triggered.connect(lambda _checked=False: self.toggle_call())
+
         voz_act = QAction("🔊  Voz de Cloe activa", self)
         voz_act.setCheckable(True)
         voz_act.setChecked(self._voice_enabled)
@@ -2272,6 +2450,7 @@ class CloePet(QWidget):
         menu.addAction(panel_act)
         menu.addAction(sleep_act)
         menu.addSeparator()
+        menu.addAction(call_act)
         menu.addAction(conv_act)
         menu.addAction(voz_act)
         menu.addSeparator()
@@ -2599,6 +2778,9 @@ class CloePet(QWidget):
         self._set_state_mode("idle")
 
     def _on_panel_text_submitted(self, text: str):
+        if self._call_active():
+            self._call_text_submitted(text)
+            return
         self._cancel_listening()
         if self._voice_io is not None:
             self._voice_io.stop_speaking()
@@ -2866,6 +3048,7 @@ class CloePet(QWidget):
             self._busy
             or self._state_mode != "idle"
             or self._conversation_mode
+            or self._call_active()
             or (self._listen_thread is not None and self._listen_thread.isRunning())
             or not hasattr(self, "client")
         ):
@@ -2886,6 +3069,7 @@ class CloePet(QWidget):
             voice_io=self._voice_io,
             speak_enabled=speak_solo,
             conversational=True,
+            spontaneous=True,
         )
         self._worker.token_received.connect(self._on_stream_token)
         self._worker.response_ready.connect(self._on_response_text_done)
@@ -2973,6 +3157,9 @@ class CloePet(QWidget):
 
     def _cleanup(self):
         try:
+            if self._call is not None:
+                self._call.stop(wait=True)
+                self._call = None
             self._conversation_mode = False
             self._solo_timer.stop()
             self._cat_timer.stop()

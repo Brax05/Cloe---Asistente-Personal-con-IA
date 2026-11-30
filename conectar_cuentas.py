@@ -5,7 +5,6 @@ Script interactivo para configurar y autorizar Spotify y Google (Gmail + Calenda
 
 import os
 import sys
-import pickle
 from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -82,10 +81,6 @@ def check_and_auth_google():
     if not os.path.isabs(creds_path):
         creds_path = os.path.join(BASE_DIR, creds_path)
 
-    token_path = os.getenv("GOOGLE_TOKEN_PATH", "token.pickle")
-    if not os.path.isabs(token_path):
-        token_path = os.path.join(BASE_DIR, token_path)
-
     if not os.path.exists(creds_path):
         print(f"❌ No se encontró el archivo '{os.path.basename(creds_path)}' en la carpeta de Cloe.")
         print("\nPara descargarlo gratis desde Google Cloud Console:")
@@ -106,27 +101,11 @@ def check_and_auth_google():
         return False
 
     try:
-        from google_auth_oauthlib.flow import InstalledAppFlow
-        from google.auth.transport.requests import Request
-        from services.google_auth import SCOPES
+        from services.google_auth import get_google_credentials
         from googleapiclient.discovery import build
 
-        creds = None
-        if os.path.exists(token_path):
-            with open(token_path, "rb") as f:
-                creds = pickle.load(f)
-
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                print("Refrescando token existente de Google...")
-                creds.refresh(Request())
-            else:
-                print("Abriendo el navegador para autorizar Calendar y Gmail...")
-                flow = InstalledAppFlow.from_client_secrets_file(creds_path, SCOPES)
-                creds = flow.run_local_server(port=0)
-
-            with open(token_path, "wb") as f:
-                pickle.dump(creds, f)
+        print("Verificando autorización de Google (si hace falta se abrirá el navegador)...")
+        creds = get_google_credentials()
 
         # Probar servicios
         cal_svc = build("calendar", "v3", credentials=creds)

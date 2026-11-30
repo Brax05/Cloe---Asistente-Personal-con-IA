@@ -5,7 +5,6 @@ import json
 import atexit
 import argparse
 import logging
-import urllib.parse
 import urllib.request
 import urllib.error
 from dotenv import load_dotenv
@@ -26,9 +25,11 @@ from services.vision_clipboard_tools import is_clipboard_request, read_clipboard
 from services.pc_control_tools import handle_pc_control_intent
 from services.web_weather_tools import handle_web_or_weather_intent
 from services.terminal_tools import handle_terminal_intent
-from tools import ToolDispatcher, available_tool_names
+from services.confirmation import resolve_pending
+from tools import TOOL_DEFINITIONS, ToolDispatcher, available_tool_names, build_inline_tools_prompt
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+ALL_TOOL_NAMES = {t["function"]["name"] for t in TOOL_DEFINITIONS}
 MODEL = "cloe"
 
 MUSIC_PATTERN = re.compile(r'(?:^|\n|\s)♪\s+([^♪\n\-~]{2,60}?)\s*-\s*([^♪\n\[\(~]{2,60})')
@@ -64,12 +65,18 @@ def should_expose_tools(user_text: str) -> bool:
     return any(kw in lower for kw in _TOOL_TRIGGER_KEYWORDS)
 
 
-def extract_inline_tool_calls(text: str) -> tuple[str, list[tuple[str, dict]]]:
+def extract_inline_tool_calls(
+    text: str, allowed_names: set[str] | None = None
+) -> tuple[str, list[tuple[str, dict]]]:
     """
-    El Modelfile de Cloe genera tool calls como texto plano JSON:
+    Detecta tool calls escritos como texto plano JSON:
       {"name": "spotify_play", "parameters": {"query": "algo"}}
-    Esta función los detecta y devuelve el texto limpio + lista de (nombre, args).
+    y devuelve el texto limpio + lista de (nombre, args).
+    Solo se extraen los JSON cuyo "name" sea una herramienta conocida (allowed_names; por defecto
+    todas las de tools.TOOL_DEFINITIONS): un JSON de ejemplo como {"name": "Juan"} se queda en el texto.
     """
+    if allowed_names is None:
+        allowed_names = ALL_TOOL_NAMES
     calls: list[tuple[str, dict]] = []
     clean = text
     i = 0
@@ -87,7 +94,7 @@ def extract_inline_tool_calls(text: str) -> tuple[str, list[tuple[str, dict]]]:
                     fragment = text[i:j + 1]
                     try:
                         obj = json.loads(fragment)
-                        if isinstance(obj, dict) and "name" in obj:
+                        if isinstance(obj, dict) and obj.get("name") in allowed_names:
                             name = obj["name"]
                             args = obj.get("parameters") or obj.get("arguments") or {}
                             if isinstance(args, dict):
@@ -175,7 +182,7 @@ def get_modelfile_system(client: ollama.Client | None = None) -> str:
     # 2. Fallback: consultar al servidor de Ollama
     if not raw and client is not None:
         try:
-            info = client.show(MODEL)
+            info = client.show(os.getenv("CLOE_OLLAMA_MODEL", MODEL).strip() or MODEL)
             system = getattr(info, "system", None)
             if system:
                 raw = system.strip()
@@ -457,9 +464,13 @@ def _stream_groq(messages: list, model: str, api_key: str, on_token=None, num_pr
     else:
         for m in messages:
             role = m.get("role", "user")
-            if role not in ("system", "user", "assistant"):
-                role = "user"
             txt = str(m.get("content", "") or "")
+            if role == "tool":
+                role, txt = "user", f"[Resultado de la herramienta]: {txt}"
+            elif role not in ("system", "user", "assistant"):
+                role = "user"
+            if not txt.strip():
+                continue
             clean_msgs.append({"role": role, "content": txt})
 
     available = _get_groq_available_models(api_key)
@@ -572,8 +583,14 @@ def _stream_gemini(messages: list, model: str, api_key: str, on_token=None, num_
             if role == "system":
                 sys_parts.append(txt)
             else:
+                if role == "tool":
+                    txt = f"[Resultado de la herramienta]: {txt}"
                 g_role = "model" if role == "assistant" else "user"
-                contents.append({"role": g_role, "parts": [{"text": txt}]})
+                if contents and contents[-1]["role"] == g_role:
+                    # Gemini exige alternar user/model: fusionar turnos consecutivos del mismo rol
+                    contents[-1]["parts"].append({"text": txt})
+                else:
+                    contents.append({"role": g_role, "parts": [{"text": txt}]})
 
     if not contents:
         contents.append({"role": "user", "parts": [{"text": "Hola"}]})
@@ -590,7 +607,7 @@ def _stream_gemini(messages: list, model: str, api_key: str, on_token=None, num_
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
-        f"?alt=sse&key={urllib.parse.quote(api_key)}"
+        "?alt=sse"
     )
     req = urllib.request.Request(
         url,
@@ -599,6 +616,7 @@ def _stream_gemini(messages: list, model: str, api_key: str, on_token=None, num_
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "User-Agent": "CloeAssistant/2.0",
+            "x-goog-api-key": api_key,
         },
         method="POST",
     )
@@ -634,11 +652,19 @@ def _chat_step_stream(client, messages: list, tools: list | None, on_token=None,
     """Ejecuta un paso de chat con el proveedor activo (Groq / Gemini en la nube o Ollama local)."""
     provider, model_name = get_active_llm_info()
 
+    # Groq y Gemini se llaman sin tool calling nativo: se les describen las herramientas en el
+    # system prompt y responden con JSON inline (lo detecta extract_inline_tool_calls).
+    cloud_messages = messages
+    if tools and provider in ("groq", "gemini"):
+        tools_prompt = build_inline_tools_prompt(tools)
+        insert_at = 1 if messages and messages[0].get("role") == "system" else 0
+        cloud_messages = messages[:insert_at] + [{"role": "system", "content": tools_prompt}] + messages[insert_at:]
+
     if provider == "groq":
         api_key = os.getenv("GROQ_API_KEY", "").strip()
         if api_key:
             try:
-                text = _stream_groq(messages, model_name, api_key, on_token=on_token, num_predict=num_predict)
+                text = _stream_groq(cloud_messages, model_name, api_key, on_token=on_token, num_predict=num_predict)
                 if text.strip():
                     return text, []
             except Exception as exc:
@@ -648,7 +674,7 @@ def _chat_step_stream(client, messages: list, tools: list | None, on_token=None,
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if api_key:
             try:
-                text = _stream_gemini(messages, model_name, api_key, on_token=on_token, num_predict=num_predict)
+                text = _stream_gemini(cloud_messages, model_name, api_key, on_token=on_token, num_predict=num_predict)
                 if text.strip():
                     return text, []
             except Exception as exc:
@@ -699,12 +725,16 @@ def run_tool_loop(
     dispatcher: ToolDispatcher,
     on_token=None,
     num_predict: int = 180,
+    detect_intents: bool = True,
 ) -> str:
     """
     Soporta dos modos de tool calling y streaming de tokens en vivo:
-    1. API nativa (response.message.tool_calls) — modelos con soporte estándar
-    2. Texto inline JSON — formato del Modelfile de Cloe
+    1. API nativa (response.message.tool_calls) — Ollama
+    2. Texto inline JSON — Groq / Gemini (y modelos de Ollama que respondan así)
     Solo expone herramientas cuando la consulta del usuario realmente lo amerita.
+
+    detect_intents=False se usa para mensajes generados por la propia app (saludo inicial,
+    charla espontánea): no se interpretan como órdenes de terminal, memoria, PC ni autorizaciones.
     """
     last_user_text = ""
     last_user_idx = -1
@@ -714,7 +744,11 @@ def run_tool_loop(
             last_user_idx = idx
             break
 
-    mem_note = extract_and_store_user_memory(last_user_text)
+    # Autorizaciones pendientes (terminal, correo, llamadas): se resuelven antes que nada.
+    # Si el usuario dice otra cosa, la acción pendiente se descarta sin ejecutarse.
+    confirm_note = resolve_pending(last_user_text) if (detect_intents and last_user_idx >= 0) else None
+
+    mem_note = extract_and_store_user_memory(last_user_text) if (detect_intents and not confirm_note) else None
     mem_block = format_memory_for_system()
     if messages and messages[0].get("role") == "system":
         base_sys = messages[0].get("content", "")
@@ -726,8 +760,13 @@ def run_tool_loop(
     if mem_note and last_user_idx >= 0 and mem_note not in last_user_text:
         messages[last_user_idx]["content"] = f"{last_user_text}\n{mem_note}"
 
+    if confirm_note:
+        messages[last_user_idx]["content"] = f"{messages[last_user_idx]['content']}\n\n{confirm_note}"
+
+    intents_on = detect_intents and not confirm_note
+
     # Portapapeles Inteligente (Módulo 2): si el usuario menciona lo que copió
-    if last_user_idx >= 0 and is_clipboard_request(last_user_text):
+    if intents_on and last_user_idx >= 0 and is_clipboard_request(last_user_text):
         clip_txt = read_clipboard_text()
         if clip_txt:
             trimmed_clip = clip_txt[:3500]
@@ -743,7 +782,7 @@ def run_tool_loop(
 
     # Control de Terminal Segura en Linux (Módulo 5): con confirmación de seguridad y bloqueo de comandos destructivos
     term_note = None
-    if last_user_idx >= 0:
+    if intents_on and last_user_idx >= 0:
         def _planner_llm(prompt_txt: str) -> str:
             txt, _ = _chat_step_stream(
                 client,
@@ -760,14 +799,14 @@ def run_tool_loop(
 
     # Control del PC en Linux (Módulo 3): volumen, abrir aplicaciones, estado de batería/disco/RAM/CPU
     pc_note = None
-    if last_user_idx >= 0 and not term_note:
+    if intents_on and last_user_idx >= 0 and not term_note:
         pc_note = handle_pc_control_intent(last_user_text)
         if pc_note:
             messages[last_user_idx]["content"] = f"{messages[last_user_idx]['content']}\n\n{pc_note}"
 
     # Búsqueda Web en Vivo y Clima Actual (Módulo 4): clima en tiempo real y noticias/web
     web_note = None
-    if last_user_idx >= 0 and not term_note and not pc_note:
+    if intents_on and last_user_idx >= 0 and not term_note and not pc_note:
         web_note = handle_web_or_weather_intent(last_user_text)
         if web_note:
             messages[last_user_idx]["content"] = f"{messages[last_user_idx]['content']}\n\n{web_note}"
@@ -775,7 +814,7 @@ def run_tool_loop(
     has_image_turn = any(bool(m.get("image_b64")) for m in messages)
     allow_tools = (
         False
-        if (has_image_turn or term_note or pc_note or web_note)
+        if (has_image_turn or confirm_note or term_note or pc_note or web_note)
         else should_expose_tools(last_user_text)
     )
     active_tools = tools if (tools and allow_tools) else None
@@ -794,9 +833,11 @@ def run_tool_loop(
         clean_content, _ = extract_inline_tool_calls(content)
         return _strip_unsolicited_music(clean_content or content, last_user_text)
 
+    known_tools = {t["function"]["name"] for t in (active_tools or [])}
+
     for _ in range(6):  # máximo 6 iteraciones para evitar loops infinitos
-        # Detectar tool calls en texto (formato del Modelfile de Cloe)
-        clean_content, text_calls = extract_inline_tool_calls(content)
+        # Detectar tool calls en texto (JSON inline); se ignoran nombres que no son herramientas activas
+        clean_content, text_calls = extract_inline_tool_calls(content, known_tools)
 
         if not api_calls and not text_calls:
             return _strip_unsolicited_music(clean_content or content, last_user_text)
@@ -824,7 +865,8 @@ def run_tool_loop(
 
         # Procesar text-based tool calls (Cloe Modelfile)
         if text_calls and not api_calls:
-            messages.append({"role": "assistant", "content": clean_content})
+            calls_txt = "\n".join(json.dumps({"name": n, "parameters": a}, ensure_ascii=False) for n, a in text_calls)
+            messages.append({"role": "assistant", "content": f"{clean_content}\n{calls_txt}".strip()})
             for name, args in text_calls:
                 if isinstance(args, dict):
                     args = {k: v for k, v in args.items()
@@ -852,6 +894,11 @@ def parse_args() -> argparse.Namespace:
         "--voz-continua",
         action="store_true",
         help="modo manos libres: Cloe escucha y responde sin pulsar Enter",
+    )
+    parser.add_argument(
+        "--llamada",
+        action="store_true",
+        help="modo llamada: conversación de voz en tiempo real con Gemini Live (requiere GEMINI_API_KEY)",
     )
     parser.add_argument(
         "--sin-tts",
@@ -914,6 +961,51 @@ def init_voice(args: argparse.Namespace):
         return None
 
 
+def run_live_call(services: dict, dispatcher: ToolDispatcher, tools: list) -> None:
+    """Modo llamada en la terminal: hablas y Cloe responde en tiempo real (Gemini Live)."""
+    import threading
+    from voice.live import LiveCallSession, LiveConfig, LiveError
+    from services.live_toolbox import CloeLiveToolbox, build_call_system_instruction
+
+    config = LiveConfig.from_env()
+    if not config.api_key:
+        print("El modo llamada necesita GEMINI_API_KEY en .env (gratis en https://aistudio.google.com/apikey).")
+        return
+
+    ended = threading.Event()
+
+    def on_event(kind: str, data: dict) -> None:
+        if kind == "user_text" and data.get("final"):
+            print(f"\nTú: {data['text']}")
+        elif kind == "cloe_text" and data.get("final"):
+            print(f"Cloe: {data['text']}")
+        elif kind == "tool":
+            print(f"  ⚙  {data['name']}")
+        elif kind == "info":
+            print(f"  · {data['message']}")
+        elif kind == "error":
+            print(f"  ✗ {data['message']}")
+        elif kind == "state" and data.get("state") == "ended":
+            ended.set()
+
+    system = build_call_system_instruction(get_modelfile_system())
+    session = LiveCallSession(
+        config, system, toolbox=CloeLiveToolbox(dispatcher, tools), on_event=on_event
+    )
+    print("\n📞 Llamando a Cloe… habla cuando quieras (Ctrl+C para colgar).\n")
+    try:
+        session.start()
+        while not ended.wait(0.5):
+            pass
+    except LiveError as exc:
+        print(f"  ✗ {exc}")
+    except KeyboardInterrupt:
+        print("\n📞 Colgando…")
+    finally:
+        session.stop()
+    print("(=^-ω-^=)ノ ¡hasta luego!")
+
+
 def main():
     args = parse_args()
     print("\n╭─────────────────────────────────╮")
@@ -926,6 +1018,10 @@ def main():
     tools_enabled = len(tools) > 0
     if services.get("calls") is not None:
         atexit.register(services["calls"].close)
+
+    if args.llamada:
+        run_live_call(services, dispatcher, tools)
+        return
 
     client = ollama.Client(host=OLLAMA_HOST)
 
@@ -976,7 +1072,7 @@ def main():
 
         messages.append({"role": "user", "content": trigger})
         print("\nCloe: ", end="", flush=True)
-        greeting = run_tool_loop(client, messages, tools, dispatcher)
+        greeting = run_tool_loop(client, messages, tools, dispatcher, detect_intents=False)
         messages.append({"role": "assistant", "content": greeting})
         print(greeting)
         if voice:
@@ -1030,10 +1126,9 @@ def main():
                 if speech_stream is not None:
                     speech_stream.feed(tok)
 
-            if tools_enabled:
-                reply = run_tool_loop(client, messages, tools, dispatcher, on_token=_on_tok)
-            else:
-                reply, _ = _chat_step_stream(client, messages, [], on_token=_on_tok)
+            # Siempre por run_tool_loop: aunque no haya Spotify/Google, la terminal, el control del PC,
+            # la memoria, el clima/web y las autorizaciones deben seguir funcionando.
+            reply = run_tool_loop(client, messages, tools, dispatcher, on_token=_on_tok)
 
             print()
             messages.append({"role": "assistant", "content": reply})

@@ -1,7 +1,9 @@
 import json
+from datetime import datetime
 from typing import Any
 
 import services.spotify_tools as sp_mod
+from services import confirmation
 import services.calendar_tools as cal_mod
 import services.gmail_tools as gm_mod
 
@@ -141,7 +143,7 @@ TOOL_DEFINITIONS = [
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Título del evento"},
-                    "date": {"type": "string", "description": "Fecha y hora del evento (ej: '2025-06-10 15:00' o 'mañana a las 3pm')"},
+                    "date": {"type": "string", "description": "Fecha y hora del evento, preferiblemente en formato 'AAAA-MM-DD HH:MM' (también acepta 'mañana a las 3pm' o 'el viernes a las 10')"},
                     "duration_minutes": {"type": "integer", "description": "Duración en minutos (default: 60)"},
                     "description": {"type": "string", "description": "Descripción opcional"},
                 },
@@ -168,7 +170,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "gmail_send",
-            "description": "Envía un correo electrónico desde Gmail",
+            "description": "Prepara un correo electrónico desde Gmail. El usuario debe autorizarlo antes de que se envíe.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -247,6 +249,8 @@ class ToolDispatcher:
         try:
             result = handler(**args)
             return json.dumps(result, ensure_ascii=False)
+        except TypeError as e:
+            return json.dumps({"error": f"Parámetros inválidos para {name}: {e}"})
         except Exception as e:
             return json.dumps({"error": str(e)})
 
@@ -297,7 +301,7 @@ class ToolDispatcher:
 
     def _spotify_volume(self, level: int):
         err = self._require_spotify()
-        return err or sp_mod.set_volume(self._sp, level)
+        return err or sp_mod.set_volume(self._sp, max(0, min(100, int(level))))
 
     # Calendar helpers
     def _require_calendar(self) -> dict | None:
@@ -311,7 +315,7 @@ class ToolDispatcher:
 
     def _calendar_upcoming(self, days: int = 7):
         err = self._require_calendar()
-        return err or cal_mod.get_upcoming_events(self._cal, days)
+        return err or cal_mod.get_upcoming_events(self._cal, int(days))
 
     def _calendar_create(self, title: str, date: str, duration_minutes: int = 60, description: str = ""):
         err = self._require_calendar()
@@ -325,11 +329,53 @@ class ToolDispatcher:
 
     def _gmail_unread(self, limit: int = 5):
         err = self._require_gmail()
-        return err or gm_mod.get_unread_emails(self._gmail, limit)
+        return err or gm_mod.get_unread_emails(self._gmail, max(1, min(int(limit), 20)))
 
     def _gmail_send(self, to: str, subject: str, body: str):
         err = self._require_gmail()
-        return err or gm_mod.send_email(self._gmail, to, subject, body)
+        if err:
+            return err
+        gmail = self._gmail
+
+        def _execute() -> str:
+            res = gm_mod.send_email(gmail, to, subject, body)
+            ok = bool(res.get("success"))
+            confirmation.set_card({
+                "kind": "terminal_result",
+                "title": f"{'✅' if ok else '⚠️'} Correo {'enviado' if ok else 'no enviado'}: {to[:40]}",
+                "subtitle": res.get("message") or res.get("error", ""),
+                "command": f"gmail_send {to}",
+            })
+            return (
+                f"[Sistema - Gmail (AUTORIZADO POR EL USUARIO)]: {json.dumps(res, ensure_ascii=False)}\n"
+                "Confírmale al usuario en 1 oración si el correo se envió."
+            )
+
+        confirmation.set_pending(
+            confirmation.PendingAction(
+                kind="email",
+                summary=f"Correo a {to}: {subject}",
+                execute=_execute,
+                cancel_note="[Sistema - Gmail]: El usuario CANCELÓ el envío del correo. Confírmale en 1 oración que no se envió.",
+            ),
+            card={
+                "kind": "terminal_confirm",
+                "title": f"✉️ ¿Enviar correo a {to[:38]}?",
+                "subtitle": f"Asunto: {subject[:60]} — {body[:70]}",
+                "command": f"gmail_send {to}",
+            },
+        )
+        return {
+            "success": False,
+            "pending_authorization": True,
+            "message": (
+                "El correo NO se ha enviado todavía: requiere autorización del usuario. "
+                "Muéstrale destinatario, asunto y cuerpo, y dile que responda 'autorizo' o 'cancelar'."
+            ),
+            "to": to,
+            "subject": subject,
+            "body": body,
+        }
 
     # Llamadas
     def _require_calls(self) -> dict | None:
@@ -348,14 +394,38 @@ class ToolDispatcher:
         err = self._require_calls()
         if err:
             return err
-        session = self._calls.start_call(numero, objetivo)
-        return {
-            "success": True,
-            "mensaje": (
-                f"Llamada iniciada a {session.number}. "
-                "Cloe conversará con el objetivo indicado."
+        calls = self._calls
+
+        def _execute() -> str:
+            try:
+                session = calls.start_call(numero, objetivo)
+                res = {
+                    "success": True,
+                    "mensaje": f"Llamada iniciada a {session.number}. Cloe conversará con el objetivo indicado.",
+                    **session.as_dict(),
+                }
+            except Exception as exc:
+                res = {"success": False, "error": str(exc)}
+            return f"[Sistema - Llamada (AUTORIZADA POR EL USUARIO)]: {json.dumps(res, ensure_ascii=False, default=str)}"
+
+        confirmation.set_pending(
+            confirmation.PendingAction(
+                kind="call",
+                summary=f"Llamar a {numero}",
+                execute=_execute,
+                cancel_note="[Sistema - Llamada]: El usuario CANCELÓ la llamada. Confírmale en 1 oración que no se llamó.",
             ),
-            **session.as_dict(),
+            card={
+                "kind": "terminal_confirm",
+                "title": f"📞 ¿Llamar a {numero}?",
+                "subtitle": f"Objetivo: {objetivo[:90]}",
+                "command": f"phone_call {numero}",
+            },
+        )
+        return {
+            "success": False,
+            "pending_authorization": True,
+            "message": "La llamada NO se ha iniciado: el usuario debe responder 'autorizo' o 'cancelar'.",
         }
 
 
@@ -382,3 +452,31 @@ def available_tool_names(services: dict) -> list[dict]:
         active |= call_tools
 
     return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in active]
+
+
+def build_inline_tools_prompt(tools: list[dict]) -> str:
+    """
+    Instrucciones para proveedores sin tool calling nativo en Cloe (Groq / Gemini):
+    el modelo responde con una línea JSON {"name": ..., "parameters": {...}} que
+    chat.extract_inline_tool_calls detecta y ejecuta.
+    """
+    if not tools:
+        return ""
+    lines = [
+        "## HERRAMIENTAS DISPONIBLES",
+        f"Fecha y hora actual: {datetime.now().strftime('%Y-%m-%d %H:%M (%A)')}.",
+        "Si necesitas una herramienta para responder, responde ÚNICAMENTE con un objeto JSON en una sola línea, "
+        'sin texto antes ni después y sin bloques markdown: {"name": "<herramienta>", "parameters": {...}}',
+        "Recibirás el resultado en el siguiente mensaje y entonces responderás al usuario con naturalidad. "
+        "NUNCA inventes eventos, correos ni canciones: si no tienes el dato, usa la herramienta.",
+        "Herramientas:",
+    ]
+    for t in tools:
+        fn = t.get("function", {})
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        required = set((fn.get("parameters") or {}).get("required") or [])
+        params = ", ".join(
+            f"{k}{'' if k in required else '?'}: {v.get('type', 'string')}" for k, v in props.items()
+        )
+        lines.append(f"- {fn.get('name')}({params}): {fn.get('description', '')}")
+    return "\n".join(lines)
