@@ -5,6 +5,11 @@ Esta es la arquitectura propia de Cloe para voz y, más adelante, telefonía.
 que habla y hace llamadas es libre; lo que se protege es la implementación
 concreta de cada repo.
 
+> **¿Buscas hablar con Cloe como en una llamada?** Eso es el **modo llamada** (botón 📞,
+> voz a voz con Gemini Live): ver [MODO_LLAMADA.md](MODO_LLAMADA.md). Esta guía cubre la
+> voz clásica local (Whisper + Kokoro/Piper) y la futura telefonía real (que Cloe marque
+> a un teléfono).
+
 ## 1. Qué funciona hoy (voz local)
 
 ```

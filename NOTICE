@@ -1,0 +1,21 @@
+Cloe — Asistente Personal con IA
+Copyright 2026 Brax05
+
+Proyecto original: https://github.com/Brax05/Cloe---Asistente-Personal-con-IA
+Autor: Brax05 (https://github.com/Brax05)
+
+Este producto incluye software desarrollado por Brax05 como parte del proyecto
+"Cloe — Asistente Personal con IA", distribuido bajo la Licencia Apache 2.0.
+
+Si usas, modificas o redistribuyes este proyecto o parte de su código, la
+Licencia Apache 2.0 (sección 4) te obliga a conservar este aviso NOTICE en tu
+distribución, en tu documentación o en una pantalla de créditos de tu programa.
+Incluye siempre el crédito al autor y el enlace al repositorio original:
+
+    Basado en "Cloe — Asistente Personal con IA" de Brax05
+    https://github.com/Brax05/Cloe---Asistente-Personal-con-IA
+
+Componentes de terceros (con sus propias licencias, no incluidos en este repositorio):
+- google-genai (Apache 2.0), PyQt6 (GPL v3), faster-whisper (MIT), kokoro-onnx (MIT),
+  edge-tts (LGPL v3 y MIT), spotipy (MIT), ollama-python (MIT), Piper TTS (MIT) y
+  las voces de Piper (cada una con su propia licencia).
